@@ -730,6 +730,68 @@
   .chart-wrap { position: relative; height: 240px; }
 
   /* ============================================================
+     REGION EXPLORER (Country -> State picker)
+     ============================================================ */
+  .region-card { padding: 22px; margin-top: 22px; }
+  .region-row {
+    display: grid;
+    grid-template-columns: 1.2fr 1.2fr auto;
+    gap: 12px;
+    align-items: end;
+  }
+  @media (max-width: 720px) { .region-row { grid-template-columns: 1fr; } }
+  .region-field { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+  .region-field label {
+    font-size: 0.72rem;
+    text-transform: uppercase;
+    letter-spacing: 1.4px;
+    color: var(--text-muted);
+    font-weight: 600;
+  }
+  .region-field select {
+    appearance: none; -webkit-appearance: none;
+    padding: 12px 38px 12px 14px;
+    background: var(--surface-2);
+    border: 1px solid var(--border-soft);
+    border-radius: 12px;
+    color: var(--text);
+    font-size: 0.92rem;
+    font-family: inherit;
+    cursor: pointer;
+    background-image: url("data:image/svg+xml;charset=utf-8,%3Csvg xmlns='http://www.w3.org/2000/svg' width='14' height='14' viewBox='0 0 24 24' fill='none' stroke='%236477a0' stroke-width='2.4' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M6 9l6 6 6-6'/%3E%3C/svg%3E");
+    background-position: right 14px center;
+    background-repeat: no-repeat;
+    background-size: 14px;
+    transition: border-color 0.2s ease, box-shadow 0.2s ease, background 0.2s ease;
+    width: 100%;
+    min-width: 0;
+  }
+  .region-field select:focus {
+    outline: none;
+    border-color: var(--accent);
+    box-shadow: 0 0 0 4px rgba(84,102,232,0.12);
+  }
+  .region-field select:disabled { opacity: 0.55; cursor: not-allowed; }
+  .region-load {
+    background: linear-gradient(135deg, var(--accent), #7a89ff);
+    color: #fff;
+    padding: 13px 22px;
+    border-radius: 12px;
+    font-weight: 600;
+    font-size: 0.92rem;
+    white-space: nowrap;
+    transition: transform 0.15s ease, filter 0.2s ease;
+  }
+  .region-load:hover { transform: translateY(-1px); filter: brightness(1.08); }
+  .region-load:disabled { opacity: 0.5; cursor: not-allowed; transform: none; filter: none; }
+  .region-hint {
+    margin-top: 10px;
+    color: var(--text-muted);
+    font-size: 0.82rem;
+  }
+  .region-hint.error { color: var(--danger); }
+
+  /* ============================================================
      ERROR + LOADING
      ============================================================ */
   .toast {
@@ -885,6 +947,23 @@
       </aside>
     </section>
 
+    <!-- ============== REGION EXPLORER ============== -->
+    <section class="card region-card reveal">
+      <div class="card-title"><h3>Explore by Country &amp; State</h3></div>
+      <div class="region-row">
+        <div class="region-field">
+          <label for="countrySelect">Country</label>
+          <select id="countrySelect"><option value="">Loading countries…</option></select>
+        </div>
+        <div class="region-field">
+          <label for="stateSelect">State / Province / Region</label>
+          <select id="stateSelect" disabled><option value="">Pick a country first</option></select>
+        </div>
+        <button class="region-load" id="regionLoadBtn" disabled>Load Weather →</button>
+      </div>
+      <div class="region-hint" id="regionHint">Browse weather for any of ~250 countries and thousands of states / provinces / regions worldwide.</div>
+    </section>
+
     <!-- ============== STATS ROW ============== -->
     <section class="stats-row" id="statsRow">
       <div class="stat reveal"><div class="stat-icon">🌡</div><div class="stat-label">Feels Like</div><div class="stat-value" id="sFeels">--°</div></div>
@@ -922,6 +1001,7 @@ const GEO_URL      = "https://geocoding-api.open-meteo.com/v1/search";
 const REV_GEO_URL  = "https://geocoding-api.open-meteo.com/v1/reverse";
 const FORECAST_URL = "https://api.open-meteo.com/v1/forecast";
 const AQ_URL       = "https://air-quality-api.open-meteo.com/v1/air-quality";
+const STATES_URL   = "https://countriesnow.space/api/v0.1/countries/states";
 
 const FAVS_KEY  = "skyline.favorites";
 const THEME_KEY = "skyline.theme";
@@ -964,6 +1044,10 @@ const els = {
   forecastCard: $("forecastCard"),
   forecastGrid: $("forecastGrid"),
   chartCard: $("chartCard"),
+  countrySelect: $("countrySelect"),
+  stateSelect: $("stateSelect"),
+  regionLoadBtn: $("regionLoadBtn"),
+  regionHint: $("regionHint"),
 };
 
 /* ----------------------------------------------------------------------------
@@ -1396,12 +1480,127 @@ function autoDetect(showErr = false) {
 }
 
 /* ----------------------------------------------------------------------------
+   REGION EXPLORER — cascading Country -> State picker covering every country
+   and state/province/region in the world. Powered by countriesnow.space
+   (free, no API key). On selection, we geocode "{state}, {country}" via
+   Open-Meteo to get coordinates, then route through loadLocation() — so all
+   the existing render code (hero scene, stats, forecast, chart, AQ) just works.
+---------------------------------------------------------------------------- */
+let regionData = [];
+
+/** Convert an ISO 3166-1 alpha-2 country code into its flag emoji. */
+function countryFlag(iso2) {
+  if (!iso2 || iso2.length !== 2) return "";
+  return iso2.toUpperCase().replace(/./g, (c) =>
+    String.fromCodePoint(127397 + c.charCodeAt(0))
+  );
+}
+
+/** Fetch the master country+states list and populate the country dropdown. */
+async function loadRegionData() {
+  try {
+    const res = await fetch(STATES_URL);
+    if (!res.ok) throw new Error("HTTP " + res.status);
+    const json = await res.json();
+    regionData = (json.data || [])
+      .filter((c) => Array.isArray(c.states) && c.states.length)
+      .sort((a, b) => a.name.localeCompare(b.name));
+    populateCountrySelect();
+    els.regionHint.textContent = `Browse weather for ${regionData.length} countries and thousands of states / provinces / regions.`;
+  } catch (err) {
+    console.warn("Region list unavailable:", err);
+    els.countrySelect.innerHTML = '<option value="">Region list unavailable</option>';
+    els.countrySelect.disabled = true;
+    els.regionHint.textContent = "Region browser couldn't load. You can still search any city by name above.";
+    els.regionHint.classList.add("error");
+  }
+}
+
+function populateCountrySelect() {
+  els.countrySelect.innerHTML =
+    '<option value="">Choose a country…</option>' +
+    regionData
+      .map((c, i) => {
+        const flag = countryFlag(c.iso2);
+        return `<option value="${i}">${flag ? flag + "  " : ""}${escapeHtml(c.name)}</option>`;
+      })
+      .join("");
+}
+
+/** When the country changes, repopulate states and reset the load button. */
+els.countrySelect.addEventListener("change", () => {
+  const idx = els.countrySelect.value;
+  if (idx === "") {
+    els.stateSelect.innerHTML = '<option value="">Pick a country first</option>';
+    els.stateSelect.disabled = true;
+    els.regionLoadBtn.disabled = true;
+    return;
+  }
+  const country = regionData[+idx];
+  const states = [...country.states].sort((a, b) => a.name.localeCompare(b.name));
+  els.stateSelect.innerHTML =
+    '<option value="">Choose a state / region…</option>' +
+    states
+      .map((s, i) => `<option value="${i}">${escapeHtml(s.name)}</option>`)
+      .join("");
+  // Stash the sorted states on the element so the load button can read them
+  els.stateSelect.dataset.countryIdx = idx;
+  els.stateSelect._sortedStates = states;
+  els.stateSelect.disabled = false;
+  els.regionLoadBtn.disabled = true;
+});
+
+/** Enable the load button only when a state is also picked. */
+els.stateSelect.addEventListener("change", () => {
+  els.regionLoadBtn.disabled = els.stateSelect.value === "";
+});
+
+/** Load weather for the chosen country+state combination. */
+els.regionLoadBtn.addEventListener("click", async () => {
+  const cIdx = els.countrySelect.value;
+  const sIdx = els.stateSelect.value;
+  if (cIdx === "" || sIdx === "") return;
+  const country = regionData[+cIdx];
+  const state   = (els.stateSelect._sortedStates || country.states)[+sIdx];
+  const query   = `${state.name}, ${country.name}`;
+  setLoading(true);
+  try {
+    let results = await geocode(query);
+    // Some state names don't geocode cleanly (e.g. very small administrative
+    // units, transliteration mismatches). Fall back to country-level so the
+    // user still gets a useful result.
+    if (!results.length) results = await geocode(country.name);
+    if (!results.length) {
+      showToast(`Couldn't find weather for "${query}".`);
+      return;
+    }
+    const r = results[0];
+    await loadLocation({
+      name: state.name,
+      country: country.name,
+      admin1: r.admin1,
+      latitude: r.latitude,
+      longitude: r.longitude,
+      label: `${state.name}, ${country.name}`,
+    });
+    // Smooth-scroll to the hero so the user sees the result without hunting.
+    document.getElementById("hero").scrollIntoView({ behavior: "smooth", block: "start" });
+  } catch (err) {
+    console.error(err);
+    showToast("Couldn't load region weather. Try again.");
+  } finally {
+    setLoading(false);
+  }
+});
+
+/* ----------------------------------------------------------------------------
    BOOT
 ---------------------------------------------------------------------------- */
 loadTheme();
 renderFavs();
 updateSaveBtn();
 autoDetect();
+loadRegionData();
 </script>
 </body>
 </html>
